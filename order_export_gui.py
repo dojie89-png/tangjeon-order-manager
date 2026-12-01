@@ -29,7 +29,7 @@ import http.server
 import socketserver
 
 
-APP_VERSION = "23.2"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
+APP_VERSION = "23.3"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
 
 
 # ── windowed exe 보호: sys.stdout/stderr 가 None 이면 print()·traceback 출력이
@@ -669,6 +669,47 @@ def format_order_datetime_for_filename(value: str) -> str:
     if len(nums) >= 8:
         return f"{nums[0:4]}-{nums[4:6]}-{nums[6:8]}_00-00-00"
     return sanitize_filename(value)
+
+
+# ---------- 발송마감 기간 ----------
+# 웹앱(kgin-order-mobile)과 같은 규칙. 공휴일은 한국천문연구원 달력 기준(웹앱 holiday-data.mjs 복사).
+SHIP_HOLIDAYS = {
+    2025: ['01-01','01-27','01-28','01-29','01-30','03-01','03-03','05-05','05-06','06-03','06-06','08-15','10-03','10-05','10-06','10-07','10-08','10-09','12-25'],
+    2026: ['01-01','02-16','02-17','02-18','03-01','03-02','05-01','05-05','05-24','05-25','06-03','06-06','07-17','08-15','08-17','09-24','09-25','09-26','10-03','10-05','10-09','12-25'],
+    2027: ['01-01','02-06','02-07','02-08','02-09','03-01','05-01','05-03','05-05','05-13','06-06','07-17','07-19','08-15','08-16','09-14','09-15','09-16','10-03','10-04','10-09','10-11','12-25','12-27'],
+}
+SHIP_CUTOFF_TANGJEON = "12:00"   # 탕전주문 발송마감
+SHIP_CUTOFF_SHOP     = "15:30"   # 약속처방 발송마감
+
+
+def is_ship_business_day(d) -> bool:
+    """주말·공휴일이 아니면 True. 공휴일 자료가 없는 연도는 주말만 본다."""
+    if d.weekday() >= 5:
+        return False
+    return d.strftime("%m-%d") not in SHIP_HOLIDAYS.get(d.year, [])
+
+
+def _ship_business_day(d, step: int):
+    for _ in range(31):
+        if is_ship_business_day(d):
+            return d
+        d += timedelta(days=step)
+    raise ValueError("영업일을 확인할 수 없습니다.")
+
+
+def shipping_cutoff_period(today=None, closing: str = SHIP_CUTOFF_TANGJEON):
+    """발송마감 기간 (시작, 종료) datetime.
+      종료 = 오늘(주말·공휴일이면 다음 영업일) 마감 시각 — 그 분 59초까지 포함
+      시작 = 직전 영업일 마감 다음 분
+    예) 화요일 → 월 12:01 ~ 화 12:00 / 월요일 → 금 12:01 ~ 월 12:00
+        토·일 → 금 12:01 ~ 다음 월 12:00"""
+    today = today or datetime.today().date()
+    hh, mm = map(int, closing.split(":"))
+    closing_day = _ship_business_day(today, 1)
+    prev_day = _ship_business_day(closing_day - timedelta(days=1), -1)
+    end = datetime.combine(closing_day, datetime.min.time()).replace(hour=hh, minute=mm)
+    start = datetime.combine(prev_day, datetime.min.time()).replace(hour=hh, minute=mm) + timedelta(minutes=1)
+    return start, end
 
 
 def parse_filter_datetime(datetime_str: str, end_of_minute: bool = False):
@@ -2269,6 +2310,7 @@ GORAE_PANAK_CODE_MAP = {
     "작약감초탕": "JYGC",
     "작약감초탕 제1가감": "JYGC1",
     "작약감초탕 제2가감": "JYGC2",
+    "작약감초탕 제3가감": "JYGC3",
     "귀비온담탕": "GBOD",
     "귀비온담탕 제1가감": "GBOD1",
     "귀비온담탕 제2가감": "GBOD2",
@@ -3203,13 +3245,23 @@ def export_label_excel(xlsx_path: str):
             # 같은 처방의 다른 표기 → 코드표 표기로 (탕전실용 처방명 단가표와 같은 기준)
             #   '당귀수산 합 평위산' = 위당귀수산 → 가감 번호도 그대로 따라감 (제1가감 → WDGSS1)
             name = re.sub(r'당귀수산\s*합\s*평위산', '위당귀수산', name)
-            hit = GORAE_PANAK_CODE_MAP.get(name) or _nospace.get(re.sub(r'\s+', '', name), '')
+
+            def _lookup(n: str) -> str:
+                return GORAE_PANAK_CODE_MAP.get(n) or _nospace.get(re.sub(r'\s+', '', n), '')
+
+            hit = _lookup(name)
+            # 괄호는 참고 메모라 위치와 상관없이 빼고 다시 찾는다
+            #   예: '당귀수산 합 평위산(위당귀수산) 제1가감' → '위당귀수산 제1가감'
+            bare = _strip_paren_notes(name)
+            if not hit and bare != name:
+                hit = _lookup(bare)
             if not hit:
-                # 괄호는 참고 메모라 위치와 상관없이 빼고 다시 찾는다
-                #   예: '당귀수산 합 평위산(위당귀수산) 제1가감' → '위당귀수산 제1가감'
-                bare = _strip_paren_notes(name)
-                if bare != name:
-                    hit = GORAE_PANAK_CODE_MAP.get(bare) or _nospace.get(re.sub(r'\s+', '', bare), '')
+                # 표에 없는 'N가감'은 기본 처방 코드 + 번호 (작약감초탕 제3가감 → JYGC3)
+                m = re.match(r'^(.*?)\s*제\s*(\d+)\s*가감$', bare)
+                if m:
+                    base_code = _lookup(m.group(1))
+                    if base_code:
+                        hit = f"{base_code}{m.group(2)}"
             return hit
 
         code = _code_of(pres)
@@ -8294,8 +8346,13 @@ def run_shop_order_job(settings: dict, progress_callback=None, log_callback=None
         from selenium.webdriver.common.by import By
         import time as _time
 
-        start_date    = settings.get("start_date", "")
-        end_date      = settings.get("end_date", "")
+        start_date    = clean_text(settings.get("start_date", ""))
+        end_date      = clean_text(settings.get("end_date", ""))
+        # 날짜칸에 시간까지 있으면('2026-11-30 15:31' — 발송마감) 사이트엔 날짜만 넘기고
+        # 목록 수집 뒤 주문일 시각으로 거른다. 종료는 그 분 59초까지 포함.
+        sp_filter_start = parse_filter_datetime(start_date)
+        sp_filter_end   = parse_filter_datetime(end_date, end_of_minute=True)
+        start_date, end_date = start_date[:10], end_date[:10]
         status_codes  = settings.get("status_codes", [""])   # 리스트, [""] = 전체
         route_filter  = settings.get("route_filter", set())  # {"H","C"} 또는 비어있으면 전체
         search_type   = settings.get("search_type", "name")
@@ -8413,6 +8470,36 @@ def run_shop_order_job(settings: dict, progress_callback=None, log_callback=None
             all_list_rows = [r for r in all_list_rows if r.get("경로", "") in route_filter]
             total = len(all_list_rows)
             log(f"경로 필터({'/'.join(sorted(route_filter))}): {before}건 → {total}건")
+
+        if sp_filter_start or sp_filter_end:
+            def _sp_order_dt(raw):
+                m = re.search(r"(\d{2,4})[/.\-](\d{1,2})[/.\-](\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?", str(raw or ""))
+                if not m:
+                    return None
+                y = int(m.group(1))
+                y = y + 2000 if y < 100 else y
+                try:
+                    return datetime(y, int(m.group(2)), int(m.group(3)),
+                                    int(m.group(4)), int(m.group(5)), int(m.group(6) or 0))
+                except ValueError:
+                    return None
+            before = total
+            kept, no_time = [], 0
+            for r in all_list_rows:
+                odt = _sp_order_dt(r.get("주문일", ""))
+                if odt is None:
+                    no_time += 1          # 시각을 못 읽은 주문은 빼지 않고 남긴다
+                    kept.append(r)
+                    continue
+                if sp_filter_start and odt < sp_filter_start:
+                    continue
+                if sp_filter_end and odt > sp_filter_end:
+                    continue
+                kept.append(r)
+            all_list_rows = kept
+            total = len(all_list_rows)
+            log(f"시각 필터({sp_filter_start or '처음'} ~ {sp_filter_end or '끝'}): {before}건 → {total}건"
+                + (f" (주문일 시각 확인 불가 {no_time}건은 포함)" if no_time else ""))
 
         if total == 0:
             update_progress(100, "수집 완료 (0건)")
@@ -8881,6 +8968,25 @@ def launch_gui():
         entry.insert(0, value)
         entry.config(fg="black")
 
+    def _set_ship_cutoff(start_date_e, end_date_e, start_time_e=None, end_time_e=None,
+                         closing=SHIP_CUTOFF_TANGJEON):
+        """[발송마감] — 직전 영업일 마감 다음 분 ~ 오늘(다음 영업일) 마감 분."""
+        s, e = shipping_cutoff_period(closing=closing)
+        if start_time_e is None:
+            # 시간칸이 없는 탭(약속처방 주문관리)은 날짜칸에 시간까지 넣는다
+            _ph_set_date(start_date_e, s.strftime("%Y-%m-%d %H:%M"))
+            _ph_set_date(end_date_e,   e.strftime("%Y-%m-%d %H:%M"))
+        else:
+            _ph_set_date(start_date_e, s.strftime("%Y-%m-%d"))
+            _ph_set_date(start_time_e, s.strftime("%H:%M"))
+            _ph_set_date(end_date_e,   e.strftime("%Y-%m-%d"))
+            _ph_set_date(end_time_e,   e.strftime("%H:%M"))
+        if s.year not in SHIP_HOLIDAYS or e.year not in SHIP_HOLIDAYS:
+            messagebox.showwarning(
+                "공휴일 자료 없음",
+                f"{e.year}년 공휴일 자료가 프로그램에 없어 주말만 빼고 계산했습니다.\n"
+                "공휴일이 끼어 있으면 기간을 직접 확인해주세요.")
+
     # 앱 아이콘 (32×32, 녹색 계열 동심 사각형)
     try:
         _icon_img = tk.PhotoImage(width=32, height=32)
@@ -9034,7 +9140,10 @@ def launch_gui():
     ttk.Button(date_btn_frame, text="어제",   command=set_yesterday,  width=_bw).grid(row=1, column=0, sticky="ew", padx=_px)
     ttk.Button(date_btn_frame, text="저번달", command=set_last_month, width=_bw).grid(row=1, column=1, sticky="ew", padx=_px)
     ttk.Button(date_btn_frame, text="작년",   command=set_last_year,  width=_bw).grid(row=1, column=2, sticky="ew", padx=_px)
-    ttk.Button(date_btn_frame, text="초기화", command=clear_dates,    width=_bw).grid(row=0, column=3, rowspan=2, sticky="nsew")
+    ttk.Button(date_btn_frame, text="발송마감",
+               command=lambda: _set_ship_cutoff(start_date_entry, end_date_entry, start_time_entry, end_time_entry),
+               width=_bw).grid(row=0, column=3, sticky="ew", pady=(0, 3))
+    ttk.Button(date_btn_frame, text="초기화", command=clear_dates,    width=_bw).grid(row=1, column=3, sticky="ew")
 
     # ── 필터 (LabelFrame) ──
     hospital_filter_var = tk.StringVar(value="")
@@ -9699,7 +9808,10 @@ def launch_gui():
     ttk.Button(d_date_btn_frame, text="어제",   command=d_set_yesterday,  width=_bw).grid(row=1, column=0, sticky="ew", padx=_px)
     ttk.Button(d_date_btn_frame, text="저번달", command=d_set_last_month, width=_bw).grid(row=1, column=1, sticky="ew", padx=_px)
     ttk.Button(d_date_btn_frame, text="작년",   command=d_set_last_year,  width=_bw).grid(row=1, column=2, sticky="ew", padx=_px)
-    ttk.Button(d_date_btn_frame, text="초기화", command=d_clear_dates,    width=_bw).grid(row=0, column=3, rowspan=2, sticky="nsew")
+    ttk.Button(d_date_btn_frame, text="발송마감",
+               command=lambda: _set_ship_cutoff(d_start_date_entry, d_end_date_entry, d_start_time_entry, d_end_time_entry),
+               width=_bw).grid(row=0, column=3, sticky="ew", pady=(0, 3))
+    ttk.Button(d_date_btn_frame, text="초기화", command=d_clear_dates,    width=_bw).grid(row=1, column=3, sticky="ew")
 
     def append_log(msg: str):
         def _do():
@@ -10621,7 +10733,10 @@ def launch_gui():
     ttk.Button(c_date_btn_frame, text="어제",   command=c_set_yesterday,  width=_bw).grid(row=1, column=0, sticky="ew", padx=_px)
     ttk.Button(c_date_btn_frame, text="저번달", command=c_set_last_month, width=_bw).grid(row=1, column=1, sticky="ew", padx=_px)
     ttk.Button(c_date_btn_frame, text="작년",   command=c_set_last_year,  width=_bw).grid(row=1, column=2, sticky="ew", padx=_px)
-    ttk.Button(c_date_btn_frame, text="초기화", command=c_clear_dates,    width=_bw).grid(row=0, column=3, rowspan=2, sticky="nsew")
+    ttk.Button(c_date_btn_frame, text="발송마감",
+               command=lambda: _set_ship_cutoff(c_start_date_entry, c_end_date_entry, c_start_time_entry, c_end_time_entry),
+               width=_bw).grid(row=0, column=3, sticky="ew", pady=(0, 3))
+    ttk.Button(c_date_btn_frame, text="초기화", command=c_clear_dates,    width=_bw).grid(row=1, column=3, sticky="ew")
 
     c_tangjeon_lf = ttk.LabelFrame(tab3, text="탕전주문 배송완료 전환", padding=(8, 4))
     c_tangjeon_lf.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 6))
@@ -10850,10 +10965,10 @@ def launch_gui():
     sp_date_lf.columnconfigure(1, weight=1)
 
     ttk.Label(sp_date_lf, text="시작").grid(row=0, column=0, sticky="w", padx=(0, 6))
-    sp_start_entry = tk.Entry(sp_date_lf, width=13, justify="center", **_ENTRY_KW)
+    sp_start_entry = tk.Entry(sp_date_lf, width=17, justify="center", **_ENTRY_KW)
     sp_start_entry.grid(row=0, column=1, sticky="ew", ipady=2)
     ttk.Label(sp_date_lf, text="종료").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=(5, 0))
-    sp_end_entry = tk.Entry(sp_date_lf, width=13, justify="center", **_ENTRY_KW)
+    sp_end_entry = tk.Entry(sp_date_lf, width=17, justify="center", **_ENTRY_KW)
     sp_end_entry.grid(row=1, column=1, sticky="ew", pady=(5, 0), ipady=2)
     _ph_add(sp_start_entry, "YYYY-MM-DD")
     _ph_add(sp_end_entry,   "YYYY-MM-DD")
@@ -10898,7 +11013,10 @@ def launch_gui():
     ttk.Button(sp_date_btn_frame, text="어제",   command=sp_set_yesterday,  width=_bw2).grid(row=1, column=0, sticky="ew", padx=(0,2))
     ttk.Button(sp_date_btn_frame, text="저번달", command=sp_set_last_month, width=_bw2).grid(row=1, column=1, sticky="ew", padx=(0,2))
     ttk.Button(sp_date_btn_frame, text="작년",   command=sp_set_last_year,  width=_bw2).grid(row=1, column=2, sticky="ew", padx=(0,2))
-    ttk.Button(sp_date_btn_frame, text="초기화", command=sp_clear_dates,    width=_bw2).grid(row=0, column=3, rowspan=2, sticky="nsew")
+    ttk.Button(sp_date_btn_frame, text="발송마감",
+               command=lambda: _set_ship_cutoff(sp_start_entry, sp_end_entry, closing=SHIP_CUTOFF_SHOP),
+               width=_bw2).grid(row=0, column=3, sticky="ew", pady=(0, 3))
+    ttk.Button(sp_date_btn_frame, text="초기화", command=sp_clear_dates,    width=_bw2).grid(row=1, column=3, sticky="ew")
 
     # ── 필터 ──
     sp_filter_lf = ttk.LabelFrame(tab4, text="필터", padding=(8, 4))
@@ -11473,7 +11591,10 @@ def launch_gui():
     ttk.Button(b_date_btns, text="어제",   command=b_set_yesterday,  width=_bw).grid(row=1, column=0, sticky="ew", padx=_px)
     ttk.Button(b_date_btns, text="저번달", command=b_set_last_month, width=_bw).grid(row=1, column=1, sticky="ew", padx=_px)
     ttk.Button(b_date_btns, text="작년",   command=b_set_last_year,  width=_bw).grid(row=1, column=2, sticky="ew", padx=_px)
-    ttk.Button(b_date_btns, text="초기화", command=b_clear_dates,    width=_bw).grid(row=0, column=3, rowspan=2, sticky="nsew")
+    ttk.Button(b_date_btns, text="발송마감",
+               command=lambda: _set_ship_cutoff(b_start_entry, b_end_entry, b_start_time_entry, b_end_time_entry),
+               width=_bw).grid(row=0, column=3, sticky="ew", pady=(0, 3))
+    ttk.Button(b_date_btns, text="초기화", command=b_clear_dates,    width=_bw).grid(row=1, column=3, sticky="ew")
 
     # ── 필터 (한의원 · 현재 상태 · 주문자/수취인) ──
     b_filter_lf = ttk.LabelFrame(tab5, text="필터", padding=(8, 4))
