@@ -29,7 +29,7 @@ import http.server
 import socketserver
 
 
-APP_VERSION = "23.4"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
+APP_VERSION = "23.5"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
 
 
 # ── windowed exe 보호: sys.stdout/stderr 가 None 이면 print()·traceback 출력이
@@ -2255,6 +2255,15 @@ def _strip_paren_notes(name: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+_PRES_MARK_CHARS = "*＊★☆※#＃?？!！·•~"
+
+
+def strip_pres_marks(name: str) -> str:
+    """처방명 앞뒤에 붙은 표시 기호를 뗀다 (조회용). 예: '*귀비온담탕 제1가감' → '귀비온담탕 제1가감'
+    라벨에 찍히는 처방명은 그대로 두고, 표에서 찾을 때만 쓴다."""
+    return clean_text(str(name or "")).strip(_PRES_MARK_CHARS + " \t").strip()
+
+
 def lookup_tangjeon_room_name(clinic: str, pres_name: str, pres_note: str = "") -> str:
     """한의원 + 처방명(+비고)으로 탕전실용 처방명을 찾는다.
 
@@ -2273,6 +2282,8 @@ def lookup_tangjeon_room_name(clinic: str, pres_name: str, pres_note: str = "") 
         return base   # 단가표 대상 한의원이 아니면 처방명 그대로
     norm_map = {_norm_pres_name(k): v for k, v in table.items()}
 
+    original = base
+    base = strip_pres_marks(base) or base   # '*귀비온담탕' 같은 표시 기호는 떼고 찾는다
     cands = [base]
     note = clean_text(str(pres_note or ""))
     if note:
@@ -2301,7 +2312,7 @@ def lookup_tangjeon_room_name(clinic: str, pres_name: str, pres_note: str = "") 
         hit = norm_map.get(_norm_pres_name(c))
         if hit:
             return hit
-    return base   # 표에 없는 처방은 처방명 그대로
+    return original   # 표에 없는 처방은 처방명 그대로 (기호 포함)
 
 
 # 처방명 → 영문 라벨코드 (고래 판암 전체 + 오창 벌크 라벨에 공용)
@@ -3247,7 +3258,7 @@ def export_label_excel(xlsx_path: str):
         _nospace = {re.sub(r'\s+', '', k): v for k, v in GORAE_PANAK_CODE_MAP.items()}
 
         def _code_of(name: str) -> str:
-            name = clean_text(name)
+            name = strip_pres_marks(name)   # '*귀비온담탕 제1가감' → '귀비온담탕 제1가감'
             if not name:
                 return ''
             # 같은 처방의 다른 표기 → 코드표 표기로 (탕전실용 처방명 단가표와 같은 기준)
