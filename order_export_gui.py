@@ -29,7 +29,7 @@ import http.server
 import socketserver
 
 
-APP_VERSION = "23.5"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
+APP_VERSION = "23.6"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
 
 
 # ── windowed exe 보호: sys.stdout/stderr 가 None 이면 print()·traceback 출력이
@@ -2264,6 +2264,54 @@ def strip_pres_marks(name: str) -> str:
     return clean_text(str(name or "")).strip(_PRES_MARK_CHARS + " \t").strip()
 
 
+# 처방명에 적힌 용량·첩수 표기 (예: '감맥대조탕 90ml(7~11세) 11첩', '감맥대조탕60ml (1~7세) 7첩')
+_PRES_VOL_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:ml|㎖|cc)", re.I)
+_PRES_CHEOP_RE = re.compile(r"\d+\s*첩")
+# 처방명에 적힌 용량이 이 값 이상일 때만 파우치용량을 고친다
+#   (예: '감맥대조탕20ml (6개월미만)' 은 실제로 60ml 파우치로 나가서 건드리지 않음)
+POUCH_VOL_FROM_NAME_MIN = 60
+
+
+def strip_dose_spec(name: str) -> str:
+    """처방명에 붙은 용량(ml)·첩수 표기를 뗀다 (조회용).
+    예: '감맥대조탕 90ml(7~11세) 11첩' → '감맥대조탕 (7~11세)'"""
+    s = _PRES_VOL_RE.sub(" ", clean_text(str(name or "")))
+    s = _PRES_CHEOP_RE.sub(" ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def pouch_volume_from_name(name: str):
+    """처방명에 적힌 파우치용량(ml, 정수). 없거나 여러 개거나 너무 작으면 None."""
+    vols = {float(v) for v in _PRES_VOL_RE.findall(clean_text(str(name or "")))}
+    if len(vols) != 1:
+        return None
+    v = vols.pop()
+    if v < POUCH_VOL_FROM_NAME_MIN or v != int(v):
+        return None
+    return int(v)
+
+
+def fix_pouch_volume_from_name(df) -> int:
+    """처방명에 용량이 적혀 있는데 파우치용량 칸과 다르면 처방명 쪽으로 고친다.
+    예: 처방명 '감맥대조탕60ml (1~7세) 7첩' + 파우치용량 110ml → 60ml. 고친 건수를 돌려준다."""
+    if df.empty or '처방명' not in df.columns or '파우치용량' not in df.columns:
+        return 0
+    fixed = 0
+    for idx, pres in df['처방명'].items():
+        vol = pouch_volume_from_name(strip_pres_marks(pres))
+        if vol is None:
+            continue
+        cur = clean_text(str(df.at[idx, '파우치용량'] or ''))
+        m = re.search(r"\d+", cur)
+        if m and int(m.group(0)) == vol:
+            continue
+        df.at[idx, '파우치용량'] = f"{vol}ml"
+        fixed += 1
+        print(f"  파우치용량 수정: {clean_text(str(df.at[idx, '환자명'] if '환자명' in df.columns else ''))} "
+              f"[{clean_text(str(pres))}] {cur or '(빈칸)'} → {vol}ml")
+    return fixed
+
+
 def lookup_tangjeon_room_name(clinic: str, pres_name: str, pres_note: str = "") -> str:
     """한의원 + 처방명(+비고)으로 탕전실용 처방명을 찾는다.
 
@@ -2308,6 +2356,11 @@ def lookup_tangjeon_room_name(clinic: str, pres_name: str, pres_note: str = "") 
     bare = _strip_paren_notes(base)
     if bare and bare != base:
         cands += [bare] + _suffix_cands(bare)
+    # 용량·첩수 표기도 뗀 이름으로 찾는다
+    #   예: '감맥대조탕 90ml(7~11세) 11첩' / '감맥대조탕60ml (1~7세) 7첩' → '감맥대조탕'
+    spec = _strip_paren_notes(strip_dose_spec(base))
+    if spec and spec not in cands:
+        cands += [spec] + _suffix_cands(spec)
     for c in cands:
         hit = norm_map.get(_norm_pres_name(c))
         if hit:
@@ -3115,6 +3168,11 @@ def export_label_excel(xlsx_path: str):
         _run_date = datetime.now().strftime('%Y.%m.%d')
     df['탕전일자'] = _run_date
 
+    # 처방명에 적힌 용량(예: 감맥대조탕60ml)과 파우치용량 칸이 다르면 처방명 쪽으로 맞춤
+    _vol_fixed = fix_pouch_volume_from_name(df)
+    if _vol_fixed:
+        print(f"  처방명 기준 파우치용량 수정: {_vol_fixed}건")
+
     df['용량'] = df['팩수'].astype(str) + '팩 / ' + df['파우치용량'].astype(str)
 
     # 벌크여부: 고래한방 + 한의원으로 택배 + 팩수<30 → "벌크", 나머지 → ""
@@ -3271,7 +3329,8 @@ def export_label_excel(xlsx_path: str):
             hit = _lookup(name)
             # 괄호는 참고 메모라 위치와 상관없이 빼고 다시 찾는다
             #   예: '당귀수산 합 평위산(위당귀수산) 제1가감' → '위당귀수산 제1가감'
-            bare = _strip_paren_notes(name)
+            #   용량·첩수 표기도 함께 뺀다 ('감맥대조탕 90ml(7~11세) 11첩' → '감맥대조탕')
+            bare = _strip_paren_notes(strip_dose_spec(name))
             if not hit and bare != name:
                 hit = _lookup(bare)
             if not hit:
