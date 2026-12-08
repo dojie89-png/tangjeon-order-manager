@@ -29,7 +29,7 @@ import http.server
 import socketserver
 
 
-APP_VERSION = "23.6"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
+APP_VERSION = "23.7"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
 
 
 # ── windowed exe 보호: sys.stdout/stderr 가 None 이면 print()·traceback 출력이
@@ -3492,6 +3492,31 @@ def _lookup_cj_sender_phone(row: dict) -> str:
         row.get("보내는분", "")
     )
 
+def format_phone_kr(val) -> str:
+    """전화번호 표기를 정리한다 — 숫자만 뽑아 하이픈을 다시 넣음.
+    사이트에 '010- 123-4567', '010-1234--5678', '010 1234 5678 ' 처럼 입력된 것을 바로잡는다.
+    자릿수가 전화번호 형태가 아니면 공백만 정리해 그대로 둔다."""
+    text = clean_text(str(val or ""))
+    d = re.sub(r"\D", "", text)
+    if not d:
+        return text
+    if d.startswith("02"):
+        if len(d) == 9:
+            return f"{d[:2]}-{d[2:5]}-{d[5:]}"
+        if len(d) == 10:
+            return f"{d[:2]}-{d[2:6]}-{d[6:]}"
+    elif d.startswith("0"):
+        if len(d) == 10:
+            return f"{d[:3]}-{d[3:6]}-{d[6:]}"
+        if len(d) == 11:
+            return f"{d[:3]}-{d[3:7]}-{d[7:]}"
+        if len(d) == 12 and d.startswith(("050", "070")):
+            return f"{d[:4]}-{d[4:8]}-{d[8:]}"
+    elif len(d) == 8 and d.startswith(("15", "16", "18")):
+        return f"{d[:4]}-{d[4:]}"
+    return text
+
+
 def _is_valid_phone(val: str) -> bool:
     """전화번호로 쓸 수 있는 값인지 (숫자 7자리 이상)"""
     digits = re.sub(r"\D", "", val)
@@ -3640,11 +3665,12 @@ def build_cj_upload_df(master_results: list, pdf_jobs: list) -> pd.DataFrame:
     def make_row(base_row, ordercode_str: str, 품명_str: str,
                  받는분_override: str = "", is_bundle: bool = False) -> list:
         """실제 양식 기준 행 (list 반환)"""
-        receiver_phone = clean_text(base_row.get("받는분_휴대폰", "") or base_row.get("받는분_전화", ""))
+        receiver_phone = format_phone_kr(base_row.get("받는분_휴대폰", "") or base_row.get("받는분_전화", ""))
         original_sender_phone = clean_text(base_row.get("보내는분_전화", "") or base_row.get("보내는분_휴대폰", ""))
         sender_phone = _lookup_cj_sender_phone(base_row) or original_sender_phone
         if not _is_valid_phone(sender_phone):
             sender_phone = original_sender_phone if _is_valid_phone(original_sender_phone) else ""
+        sender_phone = format_phone_kr(sender_phone)
         receiver_name = 받는분_override if 받는분_override else clean_text(base_row.get("받는분", ""))
         # 배송메세지1: 기본은 배송시메모. 성동필한방병원은 폭우 반송 안내 문구 추가.
         _delivery_msg = clean_text(base_row.get("배송시메모", ""))
@@ -5991,7 +6017,7 @@ def build_bulk_cj_upload_df(branch_groups: dict) -> pd.DataFrame:
         for gi, group in enumerate(groups, start=1):
             first = group[0]
             group_id = f"고래{branch}_{gi}"
-            receiver_phone = first["receiver_phone"]
+            receiver_phone = format_phone_kr(first["receiver_phone"])
             if not _is_valid_phone(receiver_phone):
                 receiver_phone = ""
             rows.append([
@@ -7990,7 +8016,7 @@ def build_shop_order_cj_df(results: list) -> pd.DataFrame:
         clinic = clean_text(r.get("한의원명", "") or "")
         recv_name = clean_text(r.get("받는분", "") or "")
         # 받는분 전화: 휴대 우선, 없으면 전화
-        recv_phone = clean_text(r.get("받는분_휴대", "") or r.get("받는분_전화", "") or "")
+        recv_phone = format_phone_kr(r.get("받는분_휴대", "") or r.get("받는분_전화", "") or "")
 
         # 실제 주문 내용(주문상품) 우선, 없으면 상품명_목록 폴백
         _raw_product = clean_text(r.get("주문상품", "") or r.get("상품명_목록", "") or "")
@@ -7998,7 +8024,7 @@ def build_shop_order_cj_df(results: list) -> pd.DataFrame:
 
         # 보내는분 정보
         sender_name = clean_text(r.get("보내는분", "") or "")
-        sender_phone = clean_text(r.get("보내는분_휴대", "") or r.get("보내는분_전화", "") or "")
+        sender_phone = format_phone_kr(r.get("보내는분_휴대", "") or r.get("보내는분_전화", "") or "")
         sender_addr = clean_text(r.get("보내는분_주소", "") or "")
         if not sender_name:
             sender_name  = _KGINBIO_SENDER["name"]
