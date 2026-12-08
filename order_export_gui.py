@@ -29,7 +29,7 @@ import http.server
 import socketserver
 
 
-APP_VERSION = "23.7"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
+APP_VERSION = "23.8"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
 
 
 # ── windowed exe 보호: sys.stdout/stderr 가 None 이면 print()·traceback 출력이
@@ -2291,6 +2291,23 @@ def pouch_volume_from_name(name: str):
     return int(v)
 
 
+def split_cho_jae_tang(note, packs: int):
+    """조제지시사항에 초탕·재탕을 따로 달인다는 요청이 있으면 [('초탕', 팩), ('재탕', 팩)].
+    예: '초탕 45팩 탕전해 주시고 재탕도45팩 탕전해 주세요' → [('초탕', 45), ('재탕', 45)]
+    탕별 팩수가 안 적혀 있으면 주문 팩수를 쓴다. 요청이 없으면 None."""
+    text = clean_text(str(note or ""))
+    if "초탕" not in text or "재탕" not in text:
+        return None
+    out = []
+    for label in ("초탕", "재탕"):
+        m = re.search(label + r"[^\d팩]{0,8}?(\d+)\s*팩", text)
+        n = int(m.group(1)) if m else int(packs or 0)
+        if n <= 0:
+            return None
+        out.append((label, n))
+    return out
+
+
 def fix_pouch_volume_from_name(df) -> int:
     """처방명에 용량이 적혀 있는데 파우치용량 칸과 다르면 처방명 쪽으로 고친다.
     예: 처방명 '감맥대조탕60ml (1~7세) 7첩' + 파우치용량 110ml → 60ml. 고친 건수를 돌려준다."""
@@ -3248,6 +3265,7 @@ def export_label_excel(xlsx_path: str):
     # ── 박스 분할: 팩수가 박스 용량 초과 시 라벨 복수 생성 ──
     import math as _math
     _split_rows = []
+    _cho_jae_count = 0
     for _, _row in label_df.iterrows():
         _clinic   = str(_row.get('한의원_구분', '') or '')
         _box_type = str(_row.get('박스포장', '') or '')
@@ -3263,23 +3281,34 @@ def export_label_excel(xlsx_path: str):
             _packs_int = int(_packs)
         except (ValueError, TypeError):
             _packs_int = 0
-        if _cap and _packs_int > _cap:
-            _n = _math.ceil(_packs_int / _cap)
-            # 팩수를 박스 수만큼 균등 분배 (예: 60팩 2박스 → 30/30, 110팩 3박스 → 37/37/36)
-            _base = _packs_int // _n
-            _rem  = _packs_int % _n
-            _pouch_vol = str(_row.get('파우치용량', '') or '')
-            for _i in range(1, _n + 1):
+        _pouch_vol = str(_row.get('파우치용량', '') or '')
+        # 초탕·재탕 요청(본가 등) → 라벨을 탕별로 나누고 박스번호 칸에 '초탕'/'재탕' 표시.
+        #   라벨에서만 나눈다 (주문마스터·택배파일은 그대로 — 한 박스에 같이 동봉)
+        _tangs = split_cho_jae_tang(_row.get('조제지시사항', ''), _packs_int)
+        if _tangs:
+            _cho_jae_count += 1
+        for _tang_label, _tang_packs in (_tangs or [('', _packs_int)]):
+            if _cap and _tang_packs > _cap:
+                _n = _math.ceil(_tang_packs / _cap)
+                # 팩수를 박스 수만큼 균등 분배 (예: 60팩 2박스 → 30/30, 110팩 3박스 → 37/37/36)
+                _base = _tang_packs // _n
+                _rem  = _tang_packs % _n
+                for _i in range(1, _n + 1):
+                    _d = _row.to_dict()
+                    _box_packs = _base + (1 if _i <= _rem else 0)
+                    _d['팩수'] = _box_packs
+                    _d['용량'] = f'{_box_packs}팩 / {_pouch_vol}'
+                    _d['박스번호'] = f'{_tang_label} {_i}/{_n}'.strip()
+                    _split_rows.append(_d)
+            else:
                 _d = _row.to_dict()
-                _box_packs = _base + (1 if _i <= _rem else 0)
-                _d['팩수'] = _box_packs
-                _d['용량'] = f'{_box_packs}팩 / {_pouch_vol}'
-                _d['박스번호'] = f'{_i}/{_n}'
+                if _tang_label:
+                    _d['팩수'] = _tang_packs
+                    _d['용량'] = f'{_tang_packs}팩 / {_pouch_vol}'
+                _d['박스번호'] = _tang_label
                 _split_rows.append(_d)
-        else:
-            _d = _row.to_dict()
-            _d['박스번호'] = ''
-            _split_rows.append(_d)
+    if _cho_jae_count:
+        print(f"  초탕·재탕 요청: {_cho_jae_count}건 → 라벨 탕별로 나눔 (박스번호 칸에 초탕/재탕)")
     label_df = pd.DataFrame(_split_rows).reset_index(drop=True)
 
     # 처방명에서 괄호 내용 분리: "오적산(소아)" → 처방명="오적산", 처방비고="소아"
