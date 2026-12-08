@@ -29,7 +29,7 @@ import http.server
 import socketserver
 
 
-APP_VERSION = "23.8"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
+APP_VERSION = "23.9"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
 
 
 # ── windowed exe 보호: sys.stdout/stderr 가 None 이면 print()·traceback 출력이
@@ -3392,13 +3392,15 @@ def export_label_excel(xlsx_path: str):
     )
 
     # 처방명에 대괄호 부착 ("위당귀수산" → "[위당귀수산]")
+    #   앞뒤 표시 기호(*, ★, ※ 등)는 라벨에서 뺀다 ("*귀비온담탕 제1가감" → "[귀비온담탕 제1가감]")
     if '처방명' in label_df.columns:
         def _wrap_pres(v):
             s = clean_text(str(v or ''))
+            if s.startswith('[') and s.endswith(']'):
+                s = s[1:-1]
+            s = strip_pres_marks(s) or s
             if not s:
                 return ''
-            if s.startswith('[') and s.endswith(']'):
-                return s
             return f'[{s}]'
         label_df['처방명'] = label_df['처방명'].apply(_wrap_pres)
 
