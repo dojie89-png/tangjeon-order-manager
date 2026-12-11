@@ -1107,8 +1107,10 @@ def is_delivery_address_mismatch(delivery_type: str, recipient_name: str) -> boo
 
 
 def is_bulk_delivery(delivery_type: str, pack_count,
-                     hospital_name: str = "", combined_address: str = "") -> bool:
-    """고래한방 + 한의원으로 택배 + 팩수<30 → 벌크 대상"""
+                     hospital_name: str = "", combined_address: str = "",
+                     pres_name=None) -> bool:
+    """고래한방 + 한의원으로 택배 + 팩수<30 + 단가표 품목 → 벌크 대상.
+    pres_name 을 주면, 고래 단가표에 없는 한약은 벌크에서 빼서 별도 포장으로 보낸다."""
     if "한의원으로 택배" not in clean_text(delivery_type):
         return False
     if "고래" not in clean_text(hospital_name):
@@ -1119,9 +1121,22 @@ def is_bulk_delivery(delivery_type: str, pack_count,
         return False
     if packs <= 0:
         return False
-    if packs < BULK_MAX_PACKS:
-        return True
-    return False
+    if packs >= BULK_MAX_PACKS:
+        return False
+    if is_gorae_off_table_pres(pres_name):
+        return False   # 단가표 외 한약 → 별도 포장
+    return True
+
+
+def is_gorae_off_table_pres(pres_name) -> bool:
+    """고래 단가표에 없는 처방이면 True (벌크 제외 → 별도 포장).
+    처방명을 모르면(None·빈칸) 판단하지 않고 False."""
+    if pres_name is None:
+        return False
+    name = clean_text(str(pres_name or ""))
+    if not name or name.lower() == "nan":
+        return False
+    return find_tangjeon_room_name("고래한방", name) is None
 
 
 # ---------- 프린트 대상 판정 ----------
@@ -2333,21 +2348,29 @@ def lookup_tangjeon_room_name(clinic: str, pres_name: str, pres_note: str = "") 
     """한의원 + 처방명(+비고)으로 탕전실용 처방명을 찾는다.
 
     단가표에 매칭되면 탕전실용 명칭을, 매칭이 없으면(대상 아닌 한의원 포함)
-    원래 처방명을 그대로 반환한다.
+    원래 처방명을 그대로 반환한다 (표에 없는 처방은 기호 포함 그대로).
+    """
+    base = clean_text(str(pres_name or ""))
+    if not base:
+        return ""
+    return find_tangjeon_room_name(clinic, base, pres_note) or base
+
+
+def find_tangjeon_room_name(clinic: str, pres_name: str, pres_note: str = ""):
+    """단가표에서 탕전실용 처방명을 찾는다. 단가표 대상이 아니거나 표에 없으면 None.
 
     실제 주문명엔 "제1가감", "가감방", "가미" 같은 접미사가 붙으므로
     원본 → 접미사 제거 순으로 단계적으로 매칭한다.
     """
     base = clean_text(str(pres_name or ""))
     if not base:
-        return ""
+        return None
     key = _tangjeon_clinic_key(clinic)
     table = TANGJEON_ROOM_NAME_MAP.get(key)
     if not table:
-        return base   # 단가표 대상 한의원이 아니면 처방명 그대로
+        return None
     norm_map = {_norm_pres_name(k): v for k, v in table.items()}
 
-    original = base
     base = strip_pres_marks(base) or base   # '*귀비온담탕' 같은 표시 기호는 떼고 찾는다
     cands = [base]
     note = clean_text(str(pres_note or ""))
@@ -2382,7 +2405,7 @@ def lookup_tangjeon_room_name(clinic: str, pres_name: str, pres_note: str = "") 
         hit = norm_map.get(_norm_pres_name(c))
         if hit:
             return hit
-    return original   # 표에 없는 처방은 처방명 그대로 (기호 포함)
+    return None
 
 
 # 처방명 → 영문 라벨코드 (고래 판암 전체 + 오창 벌크 라벨에 공용)
@@ -3200,6 +3223,7 @@ def export_label_excel(xlsx_path: str):
                 str(row.get('배송구분', '') or ''),
                 row.get('팩수', 0),
                 str(row.get('한의원_구분', '') or ''),
+                pres_name=row.get('처방명', ''),
             )
             else "",
             axis=1,
@@ -3785,6 +3809,9 @@ def build_cj_upload_df(master_results: list, pdf_jobs: list) -> pd.DataFrame:
                     return False
             except (ValueError, TypeError):
                 pass
+            # 단가표 외 한약은 CJ 포함 (별도 포장)
+            if is_gorae_off_table_pres(row.get("처방명", "")):
+                return False
             return True
         return False
 
@@ -4384,7 +4411,8 @@ def run_job(settings: dict, progress_callback=None):
 
                     delivery_type = clean_text(master_data.get("배송구분", ""))
                     pack_count = master_data.get("팩수", "")
-                    bulk = is_bulk_delivery(delivery_type, pack_count, hospital_folder_name)
+                    bulk = is_bulk_delivery(delivery_type, pack_count, hospital_folder_name,
+                                            pres_name=master_data.get("처방명", ""))
 
                     # 배송구분 vs 받는분 불일치 경고 (한의원택배인데 받는분이 개인)
                     recipient_name = clean_text(master_data.get("받는분", ""))
@@ -5975,8 +6003,13 @@ def run_bulk_scan(start_date: str = "", end_date: str = "",
                             f"{extract_gorae_branch(hospital_folder_name)}, {hold_note[:20]})")
                         continue
 
-                    if not is_bulk_delivery(delivery_type, pack_count, hospital_name, combined):
-                        log(f"  ✗ 벌크 제외: 배송={delivery_type}, 팩수={pack_count}")
+                    _pres = master_data.get("처방명", "")
+                    if not is_bulk_delivery(delivery_type, pack_count, hospital_name, combined,
+                                            pres_name=_pres):
+                        if is_gorae_off_table_pres(_pres):
+                            log(f"  ✗ 벌크 제외: 단가표 외 한약 → 별도 포장 ({ordercode or '-'}, {clean_text(str(_pres))})")
+                        else:
+                            log(f"  ✗ 벌크 제외: 배송={delivery_type}, 팩수={pack_count}")
                         continue
 
                     if not ordercode or ordercode in seen_ordercodes:
