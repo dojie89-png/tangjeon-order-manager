@@ -29,7 +29,7 @@ import http.server
 import socketserver
 
 
-APP_VERSION = "24.0"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
+APP_VERSION = "24.1"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
 
 
 # ── windowed exe 보호: sys.stdout/stderr 가 None 이면 print()·traceback 출력이
@@ -1128,15 +1128,28 @@ def is_bulk_delivery(delivery_type: str, pack_count,
     return True
 
 
+# 단가표엔 없지만 벌크로 보내는 고래 처방 (가감·괄호 메모·기호가 붙어도 같은 규칙으로 인식)
+GORAE_BULK_EXTRA_PRES = {
+    "소풍활혈탕": "소풍활혈탕",
+    "계지가계탕": "계지가계탕",
+    "반백탕": "반백탕",
+}
+
+
 def is_gorae_off_table_pres(pres_name) -> bool:
     """고래 단가표에 없는 처방이면 True (벌크 제외 → 별도 포장).
+    단가표 외라도 GORAE_BULK_EXTRA_PRES 에 있으면 벌크로 둔다.
     처방명을 모르면(None·빈칸) 판단하지 않고 False."""
     if pres_name is None:
         return False
     name = clean_text(str(pres_name or ""))
     if not name or name.lower() == "nan":
         return False
-    return find_tangjeon_room_name("고래한방", name) is None
+    if find_tangjeon_room_name("고래한방", name) is not None:
+        return False
+    if find_tangjeon_room_name("", name, table=GORAE_BULK_EXTRA_PRES) is not None:
+        return False
+    return True
 
 
 # ---------- 프린트 대상 판정 ----------
@@ -2356,17 +2369,18 @@ def lookup_tangjeon_room_name(clinic: str, pres_name: str, pres_note: str = "") 
     return find_tangjeon_room_name(clinic, base, pres_note) or base
 
 
-def find_tangjeon_room_name(clinic: str, pres_name: str, pres_note: str = ""):
+def find_tangjeon_room_name(clinic: str, pres_name: str, pres_note: str = "", table=None):
     """단가표에서 탕전실용 처방명을 찾는다. 단가표 대상이 아니거나 표에 없으면 None.
 
     실제 주문명엔 "제1가감", "가감방", "가미" 같은 접미사가 붙으므로
     원본 → 접미사 제거 순으로 단계적으로 매칭한다.
+    table 을 주면 한의원 단가표 대신 그 표에서 찾는다 (같은 이름 정리 규칙 적용).
     """
     base = clean_text(str(pres_name or ""))
     if not base:
         return None
-    key = _tangjeon_clinic_key(clinic)
-    table = TANGJEON_ROOM_NAME_MAP.get(key)
+    if table is None:
+        table = TANGJEON_ROOM_NAME_MAP.get(_tangjeon_clinic_key(clinic))
     if not table:
         return None
     norm_map = {_norm_pres_name(k): v for k, v in table.items()}
@@ -2401,6 +2415,10 @@ def find_tangjeon_room_name(clinic: str, pres_name: str, pres_note: str = ""):
     spec = _strip_paren_notes(strip_dose_spec(base))
     if spec and spec not in cands:
         cands += [spec] + _suffix_cands(spec)
+    # 한자 병기도 뗀다 ('계지가계탕 桂枝加桂湯' → '계지가계탕')
+    nohanja = re.sub(r"\s+", " ", re.sub(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+", " ", spec or base)).strip()
+    if nohanja and nohanja not in cands:
+        cands += [nohanja] + _suffix_cands(nohanja)
     for c in cands:
         hit = norm_map.get(_norm_pres_name(c))
         if hit:
