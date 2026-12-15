@@ -29,7 +29,7 @@ import http.server
 import socketserver
 
 
-APP_VERSION = "24.2"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
+APP_VERSION = "24.3"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
 
 
 # ── windowed exe 보호: sys.stdout/stderr 가 None 이면 print()·traceback 출력이
@@ -1456,7 +1456,8 @@ def parse_detail_html(html: str, detail_url: str = "", collect_index: int = 0, p
         "대표연락처_전화": rep_tel,
         "대표연락처_휴대폰": rep_mobile,
         "이메일": basic.get("이메일", ""),
-        "처방명": basic.get("처방명", "").replace("[탕전주문내역서]", "").strip(),
+        # 앞뒤 표시 기호(*, ★, ※ 등)는 추출 단계에서 뗀다 → 마스터·택배·라벨·벌크 파일 모두 깨끗하게
+        "처방명": strip_pres_marks(basic.get("처방명", "").replace("[탕전주문내역서]", "")),
         "처방명_목록": "",
         "처방명_목록추가표시": "",
         "주문날짜": normalize_datetime(basic.get("주문날짜", "")),
@@ -4233,7 +4234,7 @@ def run_job(settings: dict, progress_callback=None):
                     global_collect_index += 1
                     html_text = driver.page_source
                     master_data = parse_detail_html(html_text, href, global_collect_index, page_no)
-                    master_data["처방명_목록"] = list_name
+                    master_data["처방명_목록"] = strip_pres_marks(list_name) or list_name
                     master_data["처방명_목록추가표시"] = list_extra
 
                     status = master_data.get("진행상태", "")
