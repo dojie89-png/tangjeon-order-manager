@@ -29,7 +29,7 @@ import http.server
 import socketserver
 
 
-APP_VERSION = "24.6"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
+APP_VERSION = "24.7"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
 
 
 # ── windowed exe 보호: sys.stdout/stderr 가 None 이면 print()·traceback 출력이
@@ -2312,6 +2312,9 @@ TANGJEON_ROOM_NAME_MAP = {
         "근골사심탕": "감초사심탕 가 복령",
         "제통혈사탕": "사물탕",
         "제통소아탕": "보아탕",
+        # 세종점 단가 적용 첩약 (2026-12 추가) — 단가표 품목이라 벌크 대상
+        "지통탕": "지통탕",
+        "거담탕": "거담탕",
     },
     "청주필": {
         "당귀지통탕가감": "당귀수산",
