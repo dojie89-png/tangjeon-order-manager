@@ -29,7 +29,7 @@ import http.server
 import socketserver
 
 
-APP_VERSION = "24.4"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
+APP_VERSION = "24.5"  # 버전 관리: 소수점 = 기능추가/버그수정, 정수 = 대규모 개편
 
 
 # ── windowed exe 보호: sys.stdout/stderr 가 None 이면 print()·traceback 출력이
@@ -91,32 +91,139 @@ def _label_app_dir():
 
 _label_server_started = False
 
+# 업데이트 뒤에도 예전 프로그램이 이 포트를 잡고 있으면 새 프로그램이 예전 라벨메이커를
+# 그대로 띄우는 일이 있었다(v24.4). 그래서:
+#  - 서버마다 자기 버전을 알려주고(/__label_app_version),
+#  - 더 새 버전이 부탁하면 포트를 넘겨주고 꺼진다(/__label_app_handover),
+#  - 크롬이 라벨메이커 화면을 저장해두지 않게 한다(Cache-Control: no-store).
+_LABEL_VERSION_PATH = "/__label_app_version"
+_LABEL_HANDOVER_PATH = "/__label_app_handover"
+
+def _version_tuple(v):
+    try:
+        return tuple(int(x) for x in str(v).strip().split("."))
+    except Exception:
+        return ()
+
 class _QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-def _start_label_server():
-    global _label_server_started
-    if _label_server_started:
-        return
-    handler = functools.partial(_QuietHandler, directory=_label_app_dir())
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store, max-age=0")
+        super().end_headers()
+
+    def _send_text(self, code, text):
+        body = text.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path.split("?")[0] == _LABEL_VERSION_PATH:
+            self._send_text(200, APP_VERSION)
+            return
+        super().do_GET()
+
+    def do_POST(self):
+        if self.path.split("?")[0] != _LABEL_HANDOVER_PATH:
+            self._send_text(404, "not found")
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        requester = self.rfile.read(min(length, 64)).decode("utf-8", "replace")
+        if _version_tuple(requester) <= _version_tuple(APP_VERSION):
+            self._send_text(409, APP_VERSION)
+            return
+        self._send_text(200, "ok")
+        # 응답을 보낸 뒤 서버를 끈다(같은 스레드에서 shutdown 하면 멈추므로 다른 스레드에서).
+        threading.Thread(target=self.server.shutdown_and_close, daemon=True).start()
+
+class _LabelServer(socketserver.ThreadingTCPServer):
     # ThreadingTCPServer: 브라우저의 동시 요청(html·폰트·이미지)을 병렬 처리.
-    socketserver.ThreadingTCPServer.allow_reuse_address = True
-    try:
-        httpd = socketserver.ThreadingTCPServer(("127.0.0.1", LABEL_APP_PORT), handler)
-    except OSError:
-        _label_server_started = True  # 이미 떠 있음 → 재사용
-        return
-    httpd.daemon_threads = True
+    daemon_threads = True
+    # 윈도우에서 SO_REUSEADDR 를 켜면 이미 쓰는 포트에도 또 붙어버려 어느 서버가 응답할지
+    # 모르게 된다. 윈도우에서는 끄고 포트를 혼자 쓰게(SO_EXCLUSIVEADDRUSE) 한다.
+    allow_reuse_address = not sys.platform.startswith("win")
+
+    def server_bind(self):
+        if sys.platform.startswith("win"):
+            import socket as _socket
+            opt = getattr(_socket, "SO_EXCLUSIVEADDRUSE", None)
+            if opt is not None:
+                self.socket.setsockopt(_socket.SOL_SOCKET, opt, 1)
+        super().server_bind()
+
     # 클라이언트 연결 조기 종료(BrokenPipe 등)는 정상 상황 → 무음 처리.
     # --windowed exe 는 stderr 가 없어 기본 traceback 출력이 스레드를 죽일 수 있음.
-    httpd.handle_error = lambda request, client_address: None
+    def handle_error(self, request, client_address):
+        pass
+
+    def shutdown_and_close(self):
+        global _label_server_started
+        self.shutdown()
+        self.server_close()
+        _label_server_started = False
+
+def _label_server_request(path, data=None, timeout=2):
+    import urllib.request
+    req = urllib.request.Request(f"http://127.0.0.1:{LABEL_APP_PORT}{path}", data=data,
+                                 method="POST" if data is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace").strip()
+
+def _bind_label_server():
+    handler = functools.partial(_QuietHandler, directory=_label_app_dir())
+    return _LabelServer(("127.0.0.1", LABEL_APP_PORT), handler)
+
+def _start_label_server():
+    """라벨메이커 서버를 띄운다. 실패하면 사용자에게 보여줄 안내 문구를, 괜찮으면 None 을 돌려준다."""
+    global _label_server_started
+    if _label_server_started:
+        return None
+    try:
+        httpd = _bind_label_server()
+    except OSError:
+        httpd = None
+        # 다른 프로그램(대개 예전에 켠 이 프로그램)이 포트를 쓰고 있다.
+        try:
+            running = _label_server_request(_LABEL_VERSION_PATH)
+        except Exception:
+            running = ""  # 24.4 이하 예전 프로그램은 버전을 알려주지 못한다
+        if running and _version_tuple(running) == _version_tuple(APP_VERSION):
+            return None  # 같은 버전이 이미 떠 있음 → 그대로 사용 (_started 는 두지 않아 매번 다시 확인)
+        if running and _version_tuple(running) > _version_tuple(APP_VERSION):
+            return (f"더 새 버전({running}) 프로그램이 켜져 있어요.\n"
+                    f"지금 연 프로그램({APP_VERSION})은 닫고, 새 버전 프로그램에서 라벨 메이커를 열어주세요.")
+        # 더 예전 버전이면 포트를 넘겨달라고 부탁한 뒤 다시 띄워본다.
+        try:
+            _label_server_request(_LABEL_HANDOVER_PATH, data=APP_VERSION.encode("utf-8"))
+        except Exception:
+            pass
+        for _ in range(10):
+            time.sleep(0.3)
+            try:
+                httpd = _bind_label_server()
+                break
+            except OSError:
+                continue
+        if httpd is None:
+            return ("예전 버전 프로그램이 아직 켜져 있어서 새 라벨 메이커를 열 수 없어요.\n\n"
+                    "1. 이 프로그램 창을 모두 닫아주세요.\n"
+                    "2. Ctrl + Shift + Esc 로 작업 관리자를 열고, order_export_gui 가 남아 있으면 "
+                    "모두 '작업 끝내기' 해주세요.\n"
+                    "3. 프로그램을 다시 열어주세요.")
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     _label_server_started = True
+    return None
 
 def open_label_maker():
     try:
-        _start_label_server()
+        problem = _start_label_server()
+        if problem:
+            messagebox.showwarning("라벨 메이커", problem)
+            return
         webbrowser.open(f"http://127.0.0.1:{LABEL_APP_PORT}/index.html")
     except Exception as e:
         messagebox.showerror("라벨 메이커", f"라벨 메이커를 열 수 없습니다.\n{e}")
